@@ -9,7 +9,18 @@ fake = pathlib.Path(tmp) / "agy"
 fake.write_text("""#!/usr/bin/env python3
 import json, os, sys
 prompt = sys.argv[2] if len(sys.argv) > 2 else ""
-if "first" in os.environ["HOME"]:
+if sys.argv[1:2] == ["usage"]:
+    print("Gemini Models\\tWeekly Limit Remaining\\t88%\\t2026-12-29T13:47:05Z")
+elif sys.argv[1:2] == ["models"]:
+    print("Fetching available models...", file=sys.stderr)
+    print("gemini-test-high\\tGemini Test (High)")
+elif "stream-json" in sys.argv:
+    for delta in ("pool", "-ok"):
+        print(json.dumps({"event": "step_update", "step_update": {
+            "step_type": "agent_response", "text_delta": delta}}), flush=True)
+    print(json.dumps({"event": "result", "result": {
+        "status": "SUCCESS", "response": "pool-ok"}}))
+elif "first" in os.environ["HOME"]:
     print(json.dumps({"status": "error", "response": "quota exhausted 429"}))
 elif "[repair]" in prompt:
     reply = {"type": "tool_calls", "calls": [
@@ -120,6 +131,29 @@ assert body["stop_reason"] == "tool_use", body
 block = body["content"][0]
 assert block["type"] == "tool_use" and block["name"] == "get_weather", body
 assert block["input"] == {"city": "Tehran"}, body
+
+# Usage, models, and real streaming.
+usage = pool.parse_usage(
+    "Gemini Models\tWeekly Limit Remaining\t88%\t2026-12-29T13:47:05Z")
+assert usage[0]["remaining_percent"] == 88.0, usage
+assert pool.parse_models("gemini-test-high\tGemini Test (High)")[0]["id"] \
+    == "gemini-test-high"
+with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models") as resp:
+    ids = [m["id"] for m in json.load(resp)["data"]]
+assert "gemini-test-high" in ids, ids
+with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/usage") as resp:
+    accounts = json.load(resp)["accounts"]
+assert accounts and accounts[0]["usage"][0]["remaining_percent"] == 88.0, accounts
+
+req = urllib.request.Request(
+    f"http://127.0.0.1:{port}/v1/chat/completions",
+    data=json.dumps({"model": "antigravity-default", "stream": True,
+                     "messages": [{"role": "user", "content": "hi"}]}).encode(),
+    headers={"Authorization": f"Bearer {pool.api_key()}",
+             "Content-Type": "application/json"})
+with urllib.request.urlopen(req) as resp:
+    streamed = resp.read().decode()
+assert '"content": "pool"' in streamed and "[DONE]" in streamed, streamed
 
 server.shutdown()
 print("all tests passed")

@@ -129,6 +129,135 @@ def ask(prompt: str, model: str | None = None):
     raise RuntimeError("all accounts failed: " + " | ".join(errors))
 
 
+_cache = {}
+
+
+def _cached(key, ttl, fn):
+    hit = _cache.get(key)
+    if hit and hit[0] > time.time():
+        return hit[1]
+    value = fn()
+    _cache[key] = (time.time() + ttl, value)
+    return value
+
+
+def parse_usage(text):
+    """Parse `agy usage` TSV: family, window, percent remaining, reset."""
+    rows = []
+    for line in text.strip().splitlines():
+        parts = line.split("\t")
+        if len(parts) < 3:
+            continue
+        pct = re.search(r"(\d+(?:\.\d+)?)%", parts[2])
+        rows.append({
+            "family": parts[0], "window": parts[1],
+            "remaining_percent": float(pct.group(1)) if pct else None,
+            "resets_at": parts[3] if len(parts) > 3 else None})
+    return rows
+
+
+def parse_models(text):
+    models = []
+    for line in text.strip().splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 2 and " " not in parts[0]:
+            models.append({"id": parts[0], "name": parts[1]})
+    return models
+
+
+def _agy_read(account, args):
+    home = account / "home"
+    proc = subprocess.run([AGY] + args, cwd=account / "work",
+                          env=account_env(home), capture_output=True,
+                          text=True, timeout=120)
+    if proc.returncode != 0:
+        raise RuntimeError((proc.stderr or proc.stdout).strip()[:300])
+    return proc.stdout
+
+
+def account_usage(account):
+    return _cached(f"usage:{account.name}", 300,
+                   lambda: parse_usage(_agy_read(account, ["usage"])))
+
+
+def account_models(account):
+    return _cached(f"models:{account.name}", 3600,
+                   lambda: parse_models(_agy_read(account, ["models"])))
+
+
+def run_agy_stream(account, prompt, model):
+    """Yield text deltas from agy stream-json as they arrive."""
+    home = account / "home"
+    home.mkdir(parents=True, exist_ok=True)
+    work = account / "work"
+    work.mkdir(parents=True, exist_ok=True)
+    cmd = [AGY, "-p", prompt, "--output-format", "stream-json",
+           "--mode", "plan"]
+    if model and model != DEFAULT_MODEL:
+        cmd += ["--model", model]
+    proc = subprocess.Popen(cmd, cwd=work, env=account_env(home),
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True)
+    saw_text = False
+    try:
+        for line in proc.stdout:
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if event.get("event") == "step_update":
+                delta = (event.get("step_update") or {}).get("text_delta")
+                if delta:
+                    saw_text = True
+                    yield delta
+            elif event.get("event") == "result":
+                result = event.get("result") or {}
+                if str(result.get("status", "")).lower() not in (
+                        "ok", "success", "completed", ""):
+                    raise RuntimeError(
+                        f"agy status={result.get('status')}: "
+                        f"{result.get('error') or result.get('response', '')[:300]}")
+        proc.wait(timeout=30)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+    if not saw_text:
+        err = (proc.stderr.read() if proc.stderr else "") or ""
+        raise RuntimeError(err.strip()[:500] or "agy stream returned no text")
+
+
+def ask_stream(prompt, model=None):
+    """Yield (delta, account_name); rotate only before the first delta."""
+    accounts = account_dirs()
+    if not accounts:
+        raise RuntimeError("no accounts; run: antigravity-pool add-account <name>")
+    state = load_state()
+    now = time.time()
+    ordered = sorted(accounts,
+                     key=lambda a: state["cooldowns"].get(a.name, 0) > now)
+    errors = []
+    for account in ordered:
+        if state["cooldowns"].get(account.name, 0) > now:
+            continue
+        started = False
+        try:
+            for delta in run_agy_stream(account, prompt, model):
+                started = True
+                yield delta, account.name
+            state["last_used"] = account.name
+            state["cooldowns"].pop(account.name, None)
+            save_state(state)
+            return
+        except Exception as exc:
+            if started:
+                raise
+            errors.append(f"{account.name}: {exc}")
+            if QUOTA_RE.search(str(exc)):
+                state["cooldowns"][account.name] = now + 3600
+                save_state(state)
+    raise RuntimeError("all accounts failed: " + " | ".join(errors))
+
+
 def flatten_messages(messages):
     parts = []
     for m in messages:
@@ -369,20 +498,99 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/v1/models":
-            return self._send(200, {"data": [{
-                "id": DEFAULT_MODEL, "object": "model",
-                "owned_by": "antigravity-pool"}]})
-        if self.path == "/v1/accounts":
+            data = [{"id": DEFAULT_MODEL, "object": "model",
+                     "owned_by": "antigravity-pool"}]
+            seen = {DEFAULT_MODEL}
+            for account in account_dirs():
+                try:
+                    for m in account_models(account):
+                        if m["id"] not in seen:
+                            seen.add(m["id"])
+                            data.append({"id": m["id"], "object": "model",
+                                         "owned_by": "antigravity",
+                                         "name": m["name"]})
+                except Exception:
+                    continue
+            return self._send(200, {"data": data})
+        if self.path in ("/v1/accounts", "/v1/usage", "/v1/limits"):
             state = load_state()
             now = time.time()
-            return self._send(200, {"accounts": [{
-                "name": a.name,
-                "cooling_down": state["cooldowns"].get(a.name, 0) > now,
-                "last_used": state.get("last_used") == a.name,
-            } for a in account_dirs()]})
+            accounts = []
+            for a in account_dirs():
+                entry = {
+                    "name": a.name,
+                    "cooling_down": state["cooldowns"].get(a.name, 0) > now,
+                    "last_used": state.get("last_used") == a.name}
+                try:
+                    entry["usage"] = account_usage(a)
+                except Exception as exc:
+                    entry["usage_error"] = str(exc)
+                accounts.append(entry)
+            return self._send(200, {"accounts": accounts})
         if self.path in ("/", "/health"):
             return self._send(200, {"ok": True, "accounts": len(account_dirs())})
         return self._send(404, {"error": "not found"})
+
+    def _stream_reply(self, prompt, model):
+        anthropic = self.path == "/v1/messages"
+        msg_id = ("msg_" if anthropic else "chatcmpl-") + secrets.token_hex(8)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+
+        def emit(name, data):
+            if anthropic:
+                chunk = f"event: {name}\ndata: {json.dumps(data)}\n\n"
+            else:
+                chunk = f"data: {json.dumps(data)}\n\n"
+            self.wfile.write(chunk.encode())
+            self.wfile.flush()
+
+        try:
+            if anthropic:
+                emit("message_start", {"type": "message_start", "message": {
+                    "id": msg_id, "type": "message", "role": "assistant",
+                    "model": model, "content": [], "stop_reason": None,
+                    "usage": {"input_tokens": 0, "output_tokens": 0}}})
+                emit("content_block_start", {
+                    "type": "content_block_start", "index": 0,
+                    "content_block": {"type": "text", "text": ""}})
+            for delta, _account in ask_stream(prompt, model):
+                if anthropic:
+                    emit("content_block_delta", {
+                        "type": "content_block_delta", "index": 0,
+                        "delta": {"type": "text_delta", "text": delta}})
+                else:
+                    emit(None, {"id": msg_id,
+                                "object": "chat.completion.chunk",
+                                "model": model, "choices": [{
+                                    "index": 0,
+                                    "delta": {"content": delta},
+                                    "finish_reason": None}]})
+            if anthropic:
+                emit("content_block_stop",
+                     {"type": "content_block_stop", "index": 0})
+                emit("message_delta", {"type": "message_delta",
+                                       "delta": {"stop_reason": "end_turn"},
+                                       "usage": {"output_tokens": 0}})
+                emit("message_stop", {"type": "message_stop"})
+            else:
+                emit(None, {"id": msg_id, "object": "chat.completion.chunk",
+                            "model": model, "choices": [{
+                                "index": 0, "delta": {},
+                                "finish_reason": "stop"}]})
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+        except Exception as exc:
+            try:
+                if anthropic:
+                    emit("error", {"type": "error",
+                                   "error": {"message": str(exc)}})
+                else:
+                    emit(None, {"error": {"message": str(exc)}})
+            except Exception:
+                pass
 
     def do_POST(self):
         if not self._authorized():
@@ -407,6 +615,9 @@ class Handler(BaseHTTPRequestHandler):
         if mode == "specific" and specific not in {t["name"] for t in tools}:
             return self._send(400, {"error": f"unknown tool: {specific}"})
         calls = None
+        if payload.get("stream") and not (tools and mode != "none") and \
+                self.path in ("/v1/chat/completions", "/v1/messages"):
+            return self._stream_reply(prompt, model)
         try:
             if tools and mode != "none":
                 text, calls, usage, account = ask_with_tools(

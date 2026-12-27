@@ -60,7 +60,13 @@ Endpoints:
 
 - `POST /v1/chat/completions` — OpenAI shape, `stream: true` supported
 - `POST /v1/messages` — Anthropic shape, `stream: true` supported
-- `GET /v1/models`, `GET /v1/accounts`, `GET /health`
+- `GET /v1/models` — real model list from `agy models` (cached 1h)
+- `GET /v1/accounts`, `GET /v1/usage`, `GET /v1/limits` — per-account
+  quota from `agy usage` (cached 5m)
+- `GET /health`
+
+Streaming is real: with `stream: true` (and no tools) text deltas are
+forwarded from `agy` stream-json as they arrive.
 
 Tool calling works on both POST endpoints: declare `tools` (and optionally
 `tool_choice`) in the usual OpenAI or Anthropic shape and the gateway
@@ -86,4 +92,5 @@ python3 tests/test_pool.py
 - Tool calling is prompt-emulated, so a model can occasionally return
   malformed calls; validation plus one repair retry keeps that from
   reaching the client, at the cost of an extra request.
-- Quota windows are inferred from failures, not read from Google's quota API.
+- Quota rotation still reacts to failures; `/v1/usage` reports the
+  remaining quota but does not pre-emptively rotate.
