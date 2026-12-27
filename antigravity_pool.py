@@ -52,13 +52,23 @@ def api_key():
     return key
 
 
+def account_env(home: pathlib.Path):
+    # Hide the desktop keyring (D-Bus Secret Service): agy then stores its
+    # token in a file under the account HOME, which keeps accounts isolated
+    # and works from systemd where no session bus exists.
+    env = dict(os.environ, HOME=str(home))
+    env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+    env.pop("XDG_RUNTIME_DIR", None)
+    return env
+
+
 def run_agy(account: pathlib.Path, prompt: str, model: str | None, timeout=600):
     """Run one headless agy prompt under the account's isolated HOME."""
     home = account / "home"
     home.mkdir(parents=True, exist_ok=True)
     work = account / "work"
     work.mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ, HOME=str(home))
+    env = account_env(home)
     cmd = [AGY, "-p", prompt, "--output-format", "json"]
     if model and model != DEFAULT_MODEL:
         cmd += ["--model", model]
@@ -219,8 +229,8 @@ def cmd_add_account(name):
     (account / "work").mkdir(parents=True, exist_ok=True)
     print(f"Signing in account '{name}'. Follow the Google sign-in flow; "
           "over SSH, open the printed URL and paste the code back.")
-    env = dict(os.environ, HOME=str(home))
-    proc = subprocess.run([AGY, "login"], cwd=account / "work", env=env)
+    proc = subprocess.run([AGY, "login"], cwd=account / "work",
+                          env=account_env(home))
     print("Now verify with: antigravity-pool ask 'Reply with exactly: pool-ok'")
 
 
