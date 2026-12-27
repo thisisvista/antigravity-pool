@@ -59,8 +59,17 @@ Account state lives under `~/.antigravity-pool/accounts/<name>/`.
 Endpoints:
 
 - `POST /v1/chat/completions` — OpenAI shape, `stream: true` supported
-- `POST /v1/messages` — Anthropic shape
+- `POST /v1/messages` — Anthropic shape, `stream: true` supported
 - `GET /v1/models`, `GET /v1/accounts`, `GET /health`
+
+Tool calling works on both POST endpoints: declare `tools` (and optionally
+`tool_choice`) in the usual OpenAI or Anthropic shape and the gateway
+returns `tool_calls` / `tool_use` blocks for your client to execute, then
+accepts the tool results in the next request's history. Because `agy`
+headless only takes a prompt and returns text, calls are emulated with a
+strict JSON protocol in the prompt and validated against the declared
+schemas (unknown tools, missing required arguments and wrong types are
+rejected, with one repair retry). The gateway never executes tools itself.
 
 When an account reports quota exhaustion it cools down for an hour and the
 request retries on the next account.
@@ -74,5 +83,7 @@ python3 tests/test_pool.py
 ## Limits
 
 - One prompt per request; conversation history is flattened into the prompt.
-- Tool calling is not translated yet.
+- Tool calling is prompt-emulated, so a model can occasionally return
+  malformed calls; validation plus one repair retry keeps that from
+  reaching the client, at the cost of an extra request.
 - Quota windows are inferred from failures, not read from Google's quota API.

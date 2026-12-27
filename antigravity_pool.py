@@ -59,6 +59,15 @@ def account_env(home: pathlib.Path):
     env = dict(os.environ, HOME=str(home))
     env.pop("DBUS_SESSION_BUS_ADDRESS", None)
     env.pop("XDG_RUNTIME_DIR", None)
+    # systemd services start with a bare environment; agy silent auth
+    # needs these present to find its stored token.
+    env.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
+    env.setdefault("USER", "ubuntu")
+    env.setdefault("LOGNAME", env["USER"])
+    env.setdefault("LANG", "C.UTF-8")
+    # agy only reads its file token in remote/SSH sessions; without this
+    # marker silent auth fails under systemd even with a valid token.
+    env.setdefault("SSH_CONNECTION", "127.0.0.1 22 127.0.0.1 22")
     return env
 
 
@@ -69,7 +78,8 @@ def run_agy(account: pathlib.Path, prompt: str, model: str | None, timeout=600):
     work = account / "work"
     work.mkdir(parents=True, exist_ok=True)
     env = account_env(home)
-    cmd = [AGY, "-p", prompt, "--output-format", "json"]
+    # plan mode: answer only, no file edits or shell commands from prompts
+    cmd = [AGY, "-p", prompt, "--output-format", "json", "--mode", "plan"]
     if model and model != DEFAULT_MODEL:
         cmd += ["--model", model]
     proc = subprocess.run(cmd, cwd=work, env=env, capture_output=True,
@@ -125,11 +135,209 @@ def flatten_messages(messages):
         role = m.get("role", "user")
         content = m.get("content", "")
         if isinstance(content, list):
-            content = "\n".join(c.get("text", "") for c in content
-                                 if isinstance(c, dict))
+            blocks = []
+            for c in content:
+                if not isinstance(c, dict):
+                    continue
+                kind = c.get("type")
+                if kind == "text":
+                    blocks.append(c.get("text", ""))
+                elif kind == "tool_use":
+                    blocks.append("[tool_use %s %s] %s" % (
+                        c.get("id", ""), c.get("name", ""),
+                        json.dumps(c.get("input", {}), ensure_ascii=False)))
+                elif kind == "tool_result":
+                    inner = c.get("content", "")
+                    if isinstance(inner, list):
+                        inner = "\n".join(b.get("text", "") for b in inner
+                                           if isinstance(b, dict))
+                    blocks.append("[tool_result %s] %s" % (
+                        c.get("tool_use_id", ""), inner))
+                elif c.get("text"):
+                    blocks.append(c["text"])
+            content = "\n".join(b for b in blocks if b)
+        if m.get("tool_calls"):
+            calls = []
+            for call in m["tool_calls"]:
+                fn = call.get("function", {})
+                calls.append("[tool_call %s %s] %s" % (
+                    call.get("id", ""), fn.get("name", ""),
+                    fn.get("arguments", "{}")))
+            content = "\n".join(x for x in [content] + calls if x)
+        if role == "tool":
+            content = "[tool_result %s] %s" % (
+                m.get("tool_call_id", ""), content)
+            role = "user"
         if content:
             parts.append(f"[{role}]\n{content}")
     return "\n\n".join(parts)
+
+
+# --- Tool calling -----------------------------------------------------------
+# agy headless takes a prompt and returns text, so external tools are
+# emulated with a strict JSON protocol in the prompt: the model either
+# answers with text or proposes tool calls, which the *client* executes.
+# Calls are validated against the declared tools before they are returned.
+
+def normalize_tools(payload):
+    """Return [{name, description, parameters}] from either API shape."""
+    tools = []
+    for tool in payload.get("tools") or []:
+        if not isinstance(tool, dict):
+            continue
+        fn = tool.get("function") if isinstance(tool.get("function"), dict) \
+            else tool
+        name = fn.get("name")
+        if not name:
+            continue
+        tools.append({
+            "name": name,
+            "description": fn.get("description", ""),
+            "parameters": fn.get("parameters") or fn.get("input_schema")
+            or {"type": "object", "properties": {}},
+        })
+    return tools
+
+
+def tool_choice(payload):
+    """Return (mode, name): mode is auto, none, required, or specific."""
+    choice = payload.get("tool_choice")
+    if choice is None:
+        return "auto", None
+    if isinstance(choice, str):
+        return ("required" if choice == "required" else choice), None
+    if isinstance(choice, dict):
+        kind = choice.get("type")
+        if kind in ("function", "tool"):
+            fn = choice.get("function") or choice
+            return "specific", fn.get("name")
+        if kind == "any":
+            return "required", None
+        if kind in ("auto", "none"):
+            return kind, None
+    return "auto", None
+
+
+def tool_prompt(prompt, tools, mode, specific):
+    instruction = [
+        "[tool protocol]",
+        "You may call the tools below. The client executes them; you only",
+        "propose calls. Reply with ONLY one JSON object, no markdown fences:",
+        '  {"type": "text", "text": "<your answer>"}',
+        '  {"type": "tool_calls", "text": "<optional short note>",',
+        '   "calls": [{"name": "<tool name>", "arguments": {<args>}}]}',
+        "Use tool_calls when a tool is needed to answer; otherwise text.",
+        "Arguments must match the tool schema exactly.",
+    ]
+    if mode == "required":
+        instruction.append("You MUST call at least one tool in this reply.")
+    if mode == "specific" and specific:
+        instruction.append(f"You MUST call the tool named {specific}.")
+    instruction.append("Tools:")
+    instruction.append(json.dumps(tools, ensure_ascii=False))
+    return "\n".join(instruction) + "\n\n" + prompt
+
+
+def _type_ok(value, kind):
+    return {
+        "string": isinstance(value, str),
+        "number": isinstance(value, (int, float))
+        and not isinstance(value, bool),
+        "integer": isinstance(value, int) and not isinstance(value, bool),
+        "boolean": isinstance(value, bool),
+        "array": isinstance(value, list),
+        "object": isinstance(value, dict),
+        "null": value is None,
+    }.get(kind, True)
+
+
+def validate_calls(calls, tools, mode, specific):
+    """Return an error string, or None when the calls are acceptable."""
+    if not isinstance(calls, list) or not calls:
+        return "calls must be a non-empty list"
+    by_name = {t["name"]: t for t in tools}
+    for call in calls:
+        if not isinstance(call, dict):
+            return "each call must be an object"
+        name = call.get("name")
+        if name not in by_name:
+            return f"unknown tool: {name}"
+        if mode == "specific" and name != specific:
+            return f"must call {specific}, not {name}"
+        args = call.get("arguments")
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+                call["arguments"] = args
+            except Exception:
+                return f"arguments for {name} are not valid JSON"
+        if not isinstance(args, dict):
+            return f"arguments for {name} must be an object"
+        schema = by_name[name]["parameters"] or {}
+        props = schema.get("properties") or {}
+        for required in schema.get("required") or []:
+            if required not in args:
+                return f"{name} is missing required argument: {required}"
+        if schema.get("additionalProperties") is False:
+            extra = set(args) - set(props)
+            if extra:
+                return f"{name} got unknown arguments: {sorted(extra)}"
+        for key, value in args.items():
+            spec = props.get(key) or {}
+            kind = spec.get("type")
+            if kind and not _type_ok(value, kind):
+                return f"{name}.{key} must be {kind}"
+            if "enum" in spec and value not in spec["enum"]:
+                return f"{name}.{key} must be one of {spec['enum']}"
+    return None
+
+
+def parse_tool_reply(text, tools, mode, specific):
+    """Parse the model's JSON reply.
+
+    Returns (answer_text, calls) where calls is None for a text answer.
+    Raises ValueError with a repair-friendly message on bad output.
+    """
+    cleaned = text.strip()
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned)
+    start, end = cleaned.find("{"), cleaned.rfind("}")
+    if start < 0 or end <= start:
+        raise ValueError("reply was not a JSON object")
+    try:
+        data = json.loads(cleaned[start:end + 1])
+    except Exception:
+        raise ValueError("reply JSON did not parse")
+    if not isinstance(data, dict):
+        raise ValueError("reply must be a JSON object")
+    kind = data.get("type")
+    if kind == "text":
+        if mode in ("required", "specific"):
+            raise ValueError("a tool call was required but text was returned")
+        return str(data.get("text", "")), None
+    if kind == "tool_calls":
+        calls = data.get("calls")
+        error = validate_calls(calls, tools, mode, specific)
+        if error:
+            raise ValueError(error)
+        return str(data.get("text", "") or ""), calls
+    raise ValueError('type must be "text" or "tool_calls"')
+
+
+def ask_with_tools(prompt, model, tools, mode, specific):
+    """Ask the pool, translating tool calls; one repair retry on bad JSON."""
+    full = tool_prompt(prompt, tools, mode, specific)
+    text, usage, account = ask(full, model)
+    try:
+        answer, calls = parse_tool_reply(text, tools, mode, specific)
+        return answer, calls, usage, account
+    except ValueError as exc:
+        repair = (
+            full + "\n\n[repair]\nYour previous reply was invalid: "
+            f"{exc}\nPrevious reply:\n{text[:2000]}\n"
+            "Reply again with ONLY the JSON object described above.")
+        text, usage, account = ask(repair, model)
+        answer, calls = parse_tool_reply(text, tools, mode, specific)
+        return answer, calls, usage, account
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -140,6 +348,16 @@ class Handler(BaseHTTPRequestHandler):
         body = json.dumps(obj).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_sse(self, events):
+        body = "".join(
+            f"event: {name}\ndata: {json.dumps(data)}\n\n"
+            for name, data in events).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -184,25 +402,89 @@ class Handler(BaseHTTPRequestHandler):
         if not prompt.strip():
             return self._send(400, {"error": "no messages"})
         model = payload.get("model") or DEFAULT_MODEL
+        tools = normalize_tools(payload)
+        mode, specific = tool_choice(payload)
+        if mode == "specific" and specific not in {t["name"] for t in tools}:
+            return self._send(400, {"error": f"unknown tool: {specific}"})
+        calls = None
         try:
-            text, usage, account = ask(prompt, model)
+            if tools and mode != "none":
+                text, calls, usage, account = ask_with_tools(
+                    prompt, model, tools, mode, specific)
+            else:
+                text, usage, account = ask(prompt, model)
         except Exception as exc:
             return self._send(502, {"error": str(exc)})
         if self.path == "/v1/messages":
-            return self._send(200, {
-                "id": "msg_" + secrets.token_hex(8), "type": "message",
-                "role": "assistant", "model": model,
-                "content": [{"type": "text", "text": text}],
-                "stop_reason": "end_turn",
-                "usage": {"input_tokens": usage.get("input_tokens", 0),
-                          "output_tokens": usage.get("output_tokens", 0)}})
-        if self.path == "/v1/chat/completions":
+            content = []
+            if text:
+                content.append({"type": "text", "text": text})
+            for call in calls or []:
+                content.append({
+                    "type": "tool_use", "id": "toolu_" + secrets.token_hex(8),
+                    "name": call["name"], "input": call["arguments"]})
+            if not content:
+                content.append({"type": "text", "text": ""})
+            stop = "tool_use" if calls else "end_turn"
+            usage_out = {"input_tokens": usage.get("input_tokens", 0),
+                         "output_tokens": usage.get("output_tokens", 0)}
+            msg_id = "msg_" + secrets.token_hex(8)
             if payload.get("stream"):
+                events = [("message_start", {
+                    "type": "message_start", "message": {
+                        "id": msg_id, "type": "message", "role": "assistant",
+                        "model": model, "content": [], "stop_reason": None,
+                        "usage": usage_out}})]
+                for i, block in enumerate(content):
+                    if block["type"] == "text":
+                        events.append(("content_block_start", {
+                            "type": "content_block_start", "index": i,
+                            "content_block": {"type": "text", "text": ""}}))
+                        events.append(("content_block_delta", {
+                            "type": "content_block_delta", "index": i,
+                            "delta": {"type": "text_delta",
+                                      "text": block["text"]}}))
+                    else:
+                        events.append(("content_block_start", {
+                            "type": "content_block_start", "index": i,
+                            "content_block": {
+                                "type": "tool_use", "id": block["id"],
+                                "name": block["name"], "input": {}}}))
+                        events.append(("content_block_delta", {
+                            "type": "content_block_delta", "index": i,
+                            "delta": {"type": "input_json_delta",
+                                      "partial_json": json.dumps(
+                                          block["input"])}}))
+                    events.append(("content_block_stop", {
+                        "type": "content_block_stop", "index": i}))
+                events.append(("message_delta", {
+                    "type": "message_delta",
+                    "delta": {"stop_reason": stop},
+                    "usage": usage_out}))
+                events.append(("message_stop", {"type": "message_stop"}))
+                return self._send_sse(events)
+            return self._send(200, {
+                "id": msg_id, "type": "message",
+                "role": "assistant", "model": model,
+                "content": content, "stop_reason": stop,
+                "usage": usage_out})
+        if self.path == "/v1/chat/completions":
+            tool_calls = [{
+                "id": "call_" + secrets.token_hex(8), "type": "function",
+                "function": {"name": call["name"],
+                             "arguments": json.dumps(call["arguments"])}}
+                for call in calls or []]
+            finish = "tool_calls" if tool_calls else "stop"
+            if payload.get("stream"):
+                delta = {"role": "assistant", "content": text or None}
+                if tool_calls:
+                    delta["tool_calls"] = [
+                        dict(tc, index=i)
+                        for i, tc in enumerate(tool_calls)]
                 chunk = {"id": "chatcmpl-" + secrets.token_hex(8),
                          "object": "chat.completion.chunk", "model": model,
-                         "choices": [{"index": 0,
-                                      "delta": {"content": text},
-                                      "finish_reason": "stop"}]}
+                         "choices": [{"index": 0, "delta": delta,
+                                      "finish_reason": finish}]}
                 body = f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
@@ -210,12 +492,14 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(body)
                 return
+            message = {"role": "assistant", "content": text or None}
+            if tool_calls:
+                message["tool_calls"] = tool_calls
             return self._send(200, {
                 "id": "chatcmpl-" + secrets.token_hex(8),
                 "object": "chat.completion", "model": model,
-                "choices": [{"index": 0, "finish_reason": "stop",
-                             "message": {"role": "assistant",
-                                         "content": text}}],
+                "choices": [{"index": 0, "finish_reason": finish,
+                             "message": message}],
                 "usage": usage, "account": account})
         return self._send(404, {"error": "not found"})
 
