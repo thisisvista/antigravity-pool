@@ -229,8 +229,19 @@ def cmd_add_account(name):
     (account / "work").mkdir(parents=True, exist_ok=True)
     print(f"Signing in account '{name}'. Follow the Google sign-in flow; "
           "over SSH, open the printed URL and paste the code back.")
-    proc = subprocess.run([AGY, "login"], cwd=account / "work",
-                          env=account_env(home))
+    subprocess.run([AGY, "login"], cwd=account / "work",
+                   env=account_env(home))
+    # agy login exits 0 even when Google rejects the account, so verify
+    # with a quota read; an unverified account would poison the pool.
+    check = subprocess.run([AGY, "usage"], cwd=account / "work",
+                           env=account_env(home), capture_output=True,
+                           text=True, timeout=120)
+    if check.returncode != 0 or not check.stdout.strip():
+        import shutil
+        shutil.rmtree(account, ignore_errors=True)
+        sys.exit(f"account '{name}' did not verify (no Antigravity CLI "
+                 "access?) and was removed from the pool")
+    print(f"Account '{name}' verified: {check.stdout.strip().splitlines()[0]}")
     print("Now verify with: antigravity-pool ask 'Reply with exactly: pool-ok'")
 
 

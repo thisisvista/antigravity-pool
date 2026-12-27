@@ -16,11 +16,16 @@ terms; use accounts you own and accept that risk.
 - Python 3.10+ (standard library only)
 - Google Antigravity CLI (`agy`): `curl -fsSL https://antigravity.google/cli/install.sh | bash`
 
-## Use
+## Quick start
 
 ```bash
+git clone https://github.com/thisisvista/antigravity-pool.git
+cd antigravity-pool
+curl -fsSL https://antigravity.google/cli/install.sh | bash   # installs agy
+
 # Sign in each Google account once (interactive OAuth; over SSH it prints
-# a URL and asks for the code back)
+# a URL and asks for the code back). The account is verified after login;
+# accounts without Antigravity CLI access are rejected and removed.
 ./antigravity_pool.py add-account main
 ./antigravity_pool.py add-account second
 
@@ -30,6 +35,23 @@ terms; use accounts you own and accept that risk.
 # Local gateway (loopback only, refuses other hosts)
 ./antigravity_pool.py serve --port 8788
 ```
+
+If `agy` is not on your PATH, point `AGY_BIN` at it:
+`AGY_BIN=~/.local/bin/agy ./antigravity_pool.py ask "..."`.
+
+Call the gateway like OpenAI:
+
+```bash
+KEY=$(cat ~/.antigravity-pool/api_key)
+curl -s http://127.0.0.1:8788/v1/chat/completions \
+  -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+  -d '{"model":"antigravity-default",
+       "messages":[{"role":"user","content":"Reply with exactly: pool-ok"}]}'
+```
+
+Note: an account that works in the Antigravity app or web can still be
+rejected by the CLI (region or account-type eligibility). `add-account`
+detects that and keeps the pool clean.
 
 The gateway API key is generated at `~/.antigravity-pool/api_key` (0600).
 Account state lives under `~/.antigravity-pool/accounts/<name>/`.
